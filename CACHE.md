@@ -14,6 +14,28 @@
 
 repository_dispatch 默认使用 normal。不要用缓存命中状态代替编译和固件检查。
 
+## 自适应磁盘分配
+
+构建环境清理后，scripts/prepare-build-space.sh 根据实际可用空间分配，不假设 GitHub 机器的固定磁盘容量：
+
+- / 与 /mnt 属于同一个文件系统时，只创建一个 PV，避免重复分配吃掉根分区预留。
+- /mnt 是独立文件系统且空间足够时，才创建第二个 PV。
+- 根文件系统保留 8 GiB，独立 /mnt 保留 1 GiB；每次分配额外扣除 512 MiB 余量，创建 4 GiB swap。
+- 预计编译卷不足 32 GiB 时提前停止。32 GiB 是分配检查下限，不是完整固件构建的容量保证。
+- 挂载后复查预留、独立文件系统及编译卷可用空间，失败时按顺序回收本脚本创建的卷、loop 设备和文件；如果卸载、停用 swap、删除卷组或分离 loop 失败，则保留仍可能在使用的后端文件，交由临时 runner 销毁回收。
+
+环境准备显式安装 lvm2、e2fsprogs、util-linux，分配前检查所需命令。实际分配仅允许 GitHub 托管 Ubuntu 24.04，拒绝覆盖已有卷、分配文件或非空 /workdir。--plan 只显示计划，不创建卷。不会在 netweb 上执行实际磁盘分配。
+
+## 缓存临时空间保护
+
+actions/cache 在 RUNNER_TEMP 所在文件系统创建临时归档；TMPDIR=/workdir/tmp 不会将这些归档自动移到编译卷。
+
+恢复前分别检查临时目录和缓存目录的可用字节与 inode，同盘时计入解压数据和临时归档的合计预算。空间不足则跳过对应缓存，正常下载或编译。
+
+每次保存前，按文件实际逻辑大小、2% 压缩余量、每文件 4 KiB 元数据以及 1 GiB 安全余量检查 RUNNER_TEMP。下载快照过大时按可用空间重建较小快照；不足以建立 256 MiB 预算时跳过保存。编译对象和 Rust 分发包空间不足时直接跳过，不删除本次构建数据。检查失败也不会阻断正常编译。
+
+编译对象优先于最终下载快照保存。这里的空间预算用于提前规避磁盘写满；不能保证其他进程不会在检查后消耗空间，因此缓存 Action 本身仍保留 continue-on-error。
+
 ## 三层结构
 
 | 层 | GitHub 机器上的路径 | 策略 |
@@ -32,12 +54,12 @@ repository_dispatch 默认使用 normal。不要用缓存命中状态代替编�
 
 1. 拉取源码和插件、应用项目配置与补丁。
 2. 设置缓存路径，执行 make defconfig，计算兼容性指纹。
-3. 恢复三层缓存，将下载快照接入 dl，清零本次编译统计。
+3. 检查恢复空间，恢复可容纳的缓存，将下载快照接入 dl，清零本次编译统计。
 4. 下载缺失源码；首次无缓存时立即保存初始下载快照。
 5. 构建 OpenWrt tools、目标工具链、Rust。
 6. 验证 Rust、保存新分发包，再释放 bootstrap 中间文件。
 7. 编译固件。
-8. 保存编译期间新增的下载依赖，整理编译缓存并输出报告。
+8. 整理编译缓存及新增下载依赖，输出报告；逐层检查空间后先保存编译对象，再保存最终下载快照。
 
 普通编译失败后仍尝试保存下载及编译对象。强制取消、超时或机器磁盘故障时，不保证后续保存步骤能执行。
 
@@ -59,6 +81,8 @@ Rust 指纹包含主机系统/架构、GitHub 镜像版本、主机编译器、�
 
 构建日志 Artifact 中包含：
 
+- runner-space.json：分配方式、实际预留及编译卷可用空间。
+- cache-space-checks.jsonl：每次缓存恢复/保存的容量、inode 与跳过/缩减原因。
 - cache-report.md：本次恢复键、各层大小和 Rust 是否实际复用。
 - cache-plan.json：本次缓存键与指纹。
 - ccache-statistics.txt / sccache-statistics.txt：恢复后清零的本次统计。
@@ -76,6 +100,7 @@ Rust 指纹包含主机系统/架构、GitHub 镜像版本、主机编译器、�
 - scripts/ci-build.sh：make 退出码、日志、Rust 验证与单次回退。
 - patches/rust-dist-cache.patch：接入 Rust 原有构建/安装流程。
 - scripts/clean-rust-bootstrap.sh：验证 SDK 后清理，可重复执行。
+- scripts/prepare-build-space.sh：自适应卷分配、失败回收和分配后验证。
 - scripts/prepare-github-runner.sh：构建环境及可选 sccache 安装。
 
 旧 scripts/ci-cache-keys.sh 已被统一入口替代，应从 GitHub 删除。
