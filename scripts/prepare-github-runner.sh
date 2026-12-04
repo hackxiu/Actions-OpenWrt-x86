@@ -21,7 +21,7 @@ sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y
     python3 python3-setuptools python3-dev python3-pyelftools libncurses-dev libssl-dev \
     zlib1g-dev gawk gettext bison flex patch diffutils perl time ccache pkg-config cmake \
     ninja-build libelf-dev libtool autoconf automake autopoint texinfo help2man gperf \
-    swig quilt subversion qemu-utils
+    swig quilt subversion qemu-utils lvm2 e2fsprogs util-linux
 sudo apt-get clean
 sudo timedatectl set-timezone "${TZ:-Asia/Shanghai}"
 echo "Disk after preparation (before allocating the build volume):"
