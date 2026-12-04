@@ -30,6 +30,8 @@ env:
 
   CLASH_KERNEL: amd64
   TZ: Asia/Shanghai
+  DOWNLOAD_MIRROR: https://sources.immortalwrt.org
+  CURL_OPTIONS: '--max-time 1800 --retry-max-time 240 --speed-limit 1024 --speed-time 30'
 
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
@@ -161,12 +163,15 @@ jobs:
         find dl -size -1024c -delete
 
     - name: Compile Firmware (auto-stop on error)
+      env:
+        GOMAXPROCS: '2'
+        CARGO_BUILD_JOBS: '2'
       run: |
         cd openwrt
-        echo "Using $(nproc) threads"
+        echo "Using 4 make jobs, single-job BTF, and 2 Rust jobs"
         
         # ❗ 必须：失败立即终止
-        make -j$(nproc) || { echo "Build failed!"; exit 1; }
+        make -j4 JOBS=1 -l6 || { echo "Build failed!"; exit 1; }
 
         # 获取设备名
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
