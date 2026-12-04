@@ -69,11 +69,9 @@ jobs:
       run: |
         sudo mkdir -p /workdir
         sudo chown "$(id -u):$(id -g)" /workdir
-        mkdir -p /workdir/tmp /workdir/.cache/go-build /workdir/.cache/go-mod /workdir/.cargo
+        mkdir -p /workdir/tmp /workdir/ci-logs
         echo "TMPDIR=/workdir/tmp" >> "$GITHUB_ENV"
-        echo "GOCACHE=/workdir/.cache/go-build" >> "$GITHUB_ENV"
-        echo "GOMODCACHE=/workdir/.cache/go-mod" >> "$GITHUB_ENV"
-        echo "CARGO_HOME=/workdir/.cargo" >> "$GITHUB_ENV"
+        # Go and Cargo use OpenWrt's recipe-defined cache directories.
         df -h / /workdir
         df -i / /workdir
 
@@ -83,15 +81,6 @@ jobs:
         git clone --depth 1 --single-branch "$REPO_URL" -b "$REPO_BRANCH" openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-    - name: Cache
-      uses: klever1988/cachewrtbuild@main
-      with:
-        ccache: 'true'
-        toolchain: 'false'
-        skip: 'false'
-        clean: 'false'
-        prefix: ${{ github.workspace }}/openwrt
-
     # ---------------- Plugins -------------
     - name: luci-app-openclash
       run: |
@@ -99,25 +88,26 @@ jobs:
         mkdir luci-app-openclash
         cd luci-app-openclash
         git init
-        git remote add -f origin https://github.com/vernesong/OpenClash.git
+        git remote add origin https://github.com/vernesong/OpenClash.git
         git config core.sparsecheckout true
         echo "luci-app-openclash" >> .git/info/sparse-checkout
-        git pull --depth 1 origin master
+        git fetch --depth 1 --filter=blob:none origin master
+        git checkout --detach FETCH_HEAD
 
     - name: luci-app-romupdate
       run: |
         cd openwrt/package
-        git clone -b dev https://github.com/Blueplanet20120/luci-app-romupdate.git
+        git clone --depth 1 --single-branch -b dev https://github.com/Blueplanet20120/luci-app-romupdate.git
 
     - name: aliyundrive-webdav
       run: |
         cd openwrt/package 
-        git clone https://github.com/messense/aliyundrive-webdav.git
+        git clone --depth 1 --single-branch https://github.com/messense/aliyundrive-webdav.git
 
     - name: luci-app-frpc
       run: |
         cd openwrt/package 
-        git clone https://github.com/kuoruan/luci-app-frpc.git
+        git clone --depth 1 --single-branch https://github.com/kuoruan/luci-app-frpc.git
 
     # ---------------- Feeds -------------
     - name: Load custom feeds
@@ -141,7 +131,10 @@ jobs:
     # ---------------- Config -------------
     - name: Load custom configuration
       run: |
-        [ -e files ] && mv files openwrt/files
+        if [ -d files ]; then
+          mkdir -p openwrt/files
+          rsync -a files/ openwrt/files/
+        fi
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
 
         chmod +x $DIY_P2_SH
@@ -160,21 +153,58 @@ jobs:
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
     # ---------------- Build -------------
-    - name: Download Package
+    - name: Prepare Build Configuration and Cache Keys
+      id: keys
       run: |
         cd openwrt
-        echo -e 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y' >> .config
+        printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
         make defconfig
-        make download -j8
-        find dl -size -1024c -delete
+        bash "$GITHUB_WORKSPACE/scripts/ci-cache-keys.sh" "$PWD"
+
+    - name: Restore Download Cache
+      id: downloads
+      continue-on-error: true
+      uses: actions/cache/restore@v5
+      with:
+        path: /workdir/openwrt/dl
+        key: ${{ steps.keys.outputs.download-key }}
+        restore-keys: |
+          owrt-dl-v1-
+
+    - name: Restore Ccache
+      id: ccache
+      continue-on-error: true
+      uses: actions/cache/restore@v5
+      with:
+        path: /workdir/openwrt/.ccache
+        key: ${{ steps.keys.outputs.ccache-key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.ccache-prefix }}
+
+    - name: Download Package
+      id: download
+      run: bash scripts/ci-build.sh download
+
+    - name: Save Download Cache
+      if: steps.download.outcome == 'success' && steps.downloads.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: /workdir/openwrt/dl
+        key: ${{ steps.keys.outputs.download-key }}
+
+    - name: Build OpenWrt Tools
+      run: bash scripts/ci-build.sh tools
+
+    - name: Build Target Toolchain
+      run: bash scripts/ci-build.sh toolchain
 
     - name: Build Rust Toolchain and Release Bootstrap Space
       env:
         CARGO_BUILD_JOBS: '2'
       run: |
-        cd openwrt
-        make -j2 JOBS=1 -l6 package/feeds/packages/rust/host/compile
-        bash "$GITHUB_WORKSPACE/scripts/clean-rust-bootstrap.sh" "$PWD"
+        bash scripts/ci-build.sh rust
+        bash scripts/clean-rust-bootstrap.sh /workdir/openwrt
         df -h / /workdir
 
     - name: Compile Firmware (auto-stop on error)
@@ -186,12 +216,38 @@ jobs:
         echo "Using 4 make jobs, single-job BTF, and 2 Rust jobs"
         
         # ❗ 必须：失败立即终止
-        make -j4 JOBS=1 -l6 || { echo "Build failed!"; exit 1; }
+        bash "$GITHUB_WORKSPACE/scripts/ci-build.sh" firmware
 
         # 获取设备名
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+
+    - name: Save Ccache
+      if: ${{ always() && !cancelled() && steps.ccache.outcome == 'success' }}
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: /workdir/openwrt/.ccache
+        key: ${{ steps.keys.outputs.ccache-key }}
+
+    - name: Build Diagnostics
+      if: always()
+      run: |
+        if [ -x openwrt/staging_dir/host/bin/ccache ]; then
+          export CCACHE_DIR=/workdir/openwrt/.ccache
+          openwrt/staging_dir/host/bin/ccache -s | tee /workdir/ci-logs/ccache-statistics.txt
+        fi
+        du -sh openwrt/dl openwrt/.ccache openwrt/tmp/go-build openwrt/dl/go-mod-cache openwrt/dl/cargo 2>/dev/null || true
+
+    - name: Upload Build Logs
+      if: always()
+      uses: actions/upload-artifact@main
+      with:
+        name: OpenWrt_build_logs_${{ github.run_id }}_${{ github.run_attempt }}
+        path: /workdir/ci-logs
+        if-no-files-found: warn
+        retention-days: 7
 
     - name: Show Disk Usage
       if: always()
@@ -233,6 +289,8 @@ jobs:
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
+        compression-level: 0
+        if-no-files-found: error
 
     # ---------------- Release Tag -------------
     - name: Generate Release Tag
