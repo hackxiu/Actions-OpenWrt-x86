@@ -26,3 +26,22 @@ sudo apt-get clean
 sudo timedatectl set-timezone "${TZ:-Asia/Shanghai}"
 echo "Disk after preparation (before allocating the build volume):"
 df -h /
+
+# Optional Rust compiler cache; firmware builds still work if this download is unavailable.
+install_sccache() (
+    set -Eeuo pipefail
+    version=0.20.1
+    archive="sccache-v$version-x86_64-unknown-linux-musl"
+    temporary=$(mktemp -d)
+    trap 'rm -rf -- "$temporary"' EXIT
+    curl --fail --location --retry 2 --connect-timeout 20 --max-time 120 \
+        "https://github.com/mozilla/sccache/releases/download/v$version/$archive.tar.gz" \
+        -o "$temporary/sccache.tar.gz" || exit 1
+    echo "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9  $temporary/sccache.tar.gz" | sha256sum -c - || exit 1
+    tar -xzf "$temporary/sccache.tar.gz" -C "$temporary" || exit 1
+    "$temporary/$archive/sccache" --version || exit 1
+    sudo install -m 0755 "$temporary/$archive/sccache" /usr/local/bin/sccache
+)
+if ! install_sccache; then
+    echo "::warning::sccache unavailable; Rust compilation will proceed without it."
+fi

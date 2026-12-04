@@ -15,7 +15,7 @@ for tree in "${trees[@]}"; do
     tree=$(realpath -e "$tree")
     target=$(basename "$(dirname "$(dirname "$tree")")")
     [[ $target == target-* && $tree == "$openwrt/build_dir/$target/host/"rustc-*-src ]] || exit 1
-    [[ -f $tree/.built && -f $tree/x.py && -d $tree/build && ! -L $tree/build ]] || exit 1
+    [[ -f $tree/.built && -f $tree/x.py && ! -L $tree/build ]] || exit 1
     sdk=$(realpath -e "$openwrt/staging_dir/$target/host")
     rustc=$(realpath -e "$sdk/bin/rustc")
     cargo=$(realpath -e "$sdk/bin/cargo")
@@ -31,6 +31,11 @@ for tree in "${trees[@]}"; do
         }
     done < <(find "$sdk" -type l -print0)
     echo "Verified installed $before_rust; $before_cargo"
+    if [[ ! -e $tree/build ]]; then
+        echo "Bootstrap output already released; installed toolchain is valid."
+        continue
+    fi
+    [[ -d $tree/build ]] || exit 1
     du -sh "$tree/build"
     if [[ $mode == --check-only ]]; then
         echo "Check only: no files removed."
