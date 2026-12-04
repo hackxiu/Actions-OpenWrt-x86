@@ -22,17 +22,13 @@ function git_sparse_clone() {
 	cd .. && rm -rf $repodir
 }
 
-# Remove and update plugins
-rm -rf feeds/packages/lang/golang
-# Golang
-git clone -b 24.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
 # Add a feed source
 sed -i "/helloworld/d" "feeds.conf.default"
 echo "src-git helloworld https://github.com/fw876/helloworld.git" >>"feeds.conf.default"
 #
-# Add passwall
-echo "src-git passwall https://github.com/xiaorouji/openwrt-passwall.git;main" >>"feeds.conf.default"
-echo "src-git passwall2 https://github.com/xiaorouji/openwrt-passwall2.git;main" >>"feeds.conf.default"
+# Add PassWall and PassWall2 with shared dependencies first
+sed -i '/^src-git[[:space:]]\+passwall\(_packages\|2\)\?[[:space:]]/d' feeds.conf.default
+sed -i '1i src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main\nsrc-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main\nsrc-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main' feeds.conf.default
 # iStore
 echo "src-git istore https://github.com/linkease/istore;main" >>"feeds.conf.default"
 # DDNS.to
@@ -50,7 +46,7 @@ touch files/usr/share/hackxiu-auto.sh
 touch files/usr/share/hackxiu-pw.sh
 
 # backup config
-cat >>/etc/sysupgrade.conf <<-EOF
+cat >>files/etc/sysupgrade.conf <<-EOF
 	/etc/config/dhcp
 	/etc/config/sing-box
 	/etc/config/romupdate
@@ -70,62 +66,35 @@ cat >>/etc/sysupgrade.conf <<-EOF
 EOF
 
 cat >rename.sh <<-\EOF
-	#!/bin/bash
-	rm -rf  bin/targets/x86/64/config.buildinfo
-	rm -rf  bin/targets/x86/64/feeds.buildinfo
-	rm -rf  bin/targets/x86/64/openwrt-x86-64-generic-kernel.bin
-	rm -rf  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.vmdk
-	rm -rf  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.vmdk
-	rm -rf  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-rootfs.img.gz
-	rm -rf  bin/targets/x86/64/openwrt-x86-64-generic.manifest
-	rm -rf bin/targets/x86/64/sha256sums
-	rm -rf  bin/targets/x86/64/version.buildinfo
-	sleep 2
-	rename_version=`cat files/etc/hackxiu_version`
-	str1=`grep "KERNEL_PATCHVER:="  target/linux/x86/Makefile | cut -d = -f 2` #判断当前默认内核版本号如5.10
-	#ver414=`grep "LINUX_VERSION-4.14 ="  include/kernel-4.14 | cut -d . -f 3`
-	#ver419=`grep "LINUX_VERSION-4.19 ="  include/kernel-4.19 | cut -d . -f 3`
-	ver54=`grep "LINUX_VERSION-5.4 ="  include/kernel-5.4 | cut -d . -f 3`
-	ver510=`grep "LINUX_VERSION-5.10 ="  include/kernel-5.10 | cut -d . -f 3`
-	ver515=`grep "LINUX_VERSION-5.15 ="  include/kernel-5.15 | cut -d . -f 3`
-	ver61=`grep "LINUX_VERSION-6.1 ="  include/kernel-6.1 | cut -d . -f 3`
-	ver66=`grep "LINUX_VERSION-6.6 ="  include/kernel-6.6 | cut -d . -f 3`
-	if [ "$str1" = "5.4" ];then
-	   mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver54}_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver54}_uefi-gpt_dev_hackxiu.img.gz
-	elif [ "$str1" = "5.10" ];then
-	   mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver510}_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver510}_uefi-gpt_dev_hackxiu.img.gz
-	elif [ "$str1" = "5.15" ];then
-	   mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver515}_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver515}_uefi-gpt_dev_hackxiu.img.gz
-	elif [ "$str1" = "6.1" ];then
-	  if [ ! $ver66 ]; then
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver61}0_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver61}0_uefi-gpt_dev_hackxiu.img.gz
-	 else
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver61}_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver61}_uefi-gpt_dev_hackxiu.img.gz
-	   fi 
-	elif [ "$str1" = "6.6" ];then
-	  if [ ! $ver66 ]; then
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver66}0_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver66}0_uefi-gpt_dev_hackxiu.img.gz
-	 else
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz       bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver66}_dev_hackxiu.img.gz
-	  mv  bin/targets/x86/64/openwrt-x86-64-generic-squashfs-combined-efi.img.gz   bin/targets/x86/64/openwrt_x86-64-${rename_version}_${str1}.${ver66}_uefi-gpt_dev_hackxiu.img.gz
-	   fi
-	fi
-	ls bin/targets/x86/64 | grep "gpt_dev_hackxiu.img" | cut -d - -f 3 | cut -d _ -f 1-2 > wget/op_version1
-	#md5
-	ls -l  "bin/targets/x86/64" | awk -F " " '{print $9}' > wget/open_dev_md5
-	dev_version=`grep "_uefi-gpt_dev_hackxiu.img.gz" wget/open_dev_md5 | cut -d - -f 3 | cut -d _ -f 1-2`
-	openwrt_dev=openwrt_x86-64-${dev_version}_dev_hackxiu.img.gz
-	openwrt_dev_uefi=openwrt_x86-64-${dev_version}_uefi-gpt_dev_hackxiu.img.gz
-	cd bin/targets/x86/64
-	md5sum $openwrt_dev > openwrt_dev.md5
-	md5sum $openwrt_dev_uefi > openwrt_dev_uefi.md5
-	exit 0
+#!/bin/bash
+set -euo pipefail
+rename_version=$(cat files/etc/hackxiu_version)
+str1=$(sed -n 's/^[[:space:]]*KERNEL_PATCHVER[[:space:]]*:=[[:space:]]*//p' target/linux/x86/Makefile)
+kernel_patch=$(awk -v key="LINUX_VERSION-${str1}" '$1 == key && $2 == "=" {print $3}' "include/kernel-${str1}")
+if [ -z "$rename_version" ] || [ -z "$str1" ] || [ -z "$kernel_patch" ]; then
+    echo "Missing firmware or kernel version" >&2
+    exit 1
+fi
+output=bin/targets/x86/64
+bios="$output/openwrt-x86-64-generic-squashfs-combined.img.gz"
+uefi="$output/openwrt-x86-64-generic-squashfs-combined-efi.img.gz"
+test -s "$bios"
+test -s "$uefi"
+dev_version="${rename_version}_${str1}${kernel_patch}"
+openwrt_dev="openwrt_x86-64-${dev_version}_dev_hackxiu.img.gz"
+openwrt_dev_uefi="openwrt_x86-64-${dev_version}_uefi-gpt_dev_hackxiu.img.gz"
+test ! -e "$output/$openwrt_dev"
+test ! -e "$output/$openwrt_dev_uefi"
+rm -f "$output/config.buildinfo" "$output/feeds.buildinfo" "$output/version.buildinfo" "$output/sha256sums"
+rm -f "$output/openwrt-x86-64-generic-kernel.bin" "$output/openwrt-x86-64-generic.manifest"
+rm -f "$output/openwrt-x86-64-generic-squashfs-combined-efi.vmdk" "$output/openwrt-x86-64-generic-squashfs-combined.vmdk" "$output/openwrt-x86-64-generic-squashfs-rootfs.img.gz"
+mv "$bios" "$output/$openwrt_dev"
+mv "$uefi" "$output/$openwrt_dev_uefi"
+printf '%s\n' "$dev_version" > wget/op_version1
+ls "$output" > wget/open_dev_md5
+cd "$output"
+md5sum "$openwrt_dev" > openwrt_dev.md5
+md5sum "$openwrt_dev_uefi" > openwrt_dev_uefi.md5
 EOF
 
 cat >hackxiu.sh <<-\EOOF
