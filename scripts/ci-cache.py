@@ -178,8 +178,9 @@ def hydrate(root, cache):
             link_or_copy(source, destination)
 
 
-def snapshot(root, cache):
+def snapshot(root, cache, limit=None):
     """Archive downloads; keep Git databases/indexes atomic and omit credentials."""
+    limit = DOWNLOAD_LIMIT if limit is None else limit
     download = root / "dl"
     files = [p for p in download.glob("*") if p.is_file() and not p.is_symlink()]
     for name in ("rustc", "go-mod-cache/cache/download", "cargo/registry/cache"):
@@ -197,7 +198,7 @@ def snapshot(root, cache):
     chosen, size = [], 0
     for group in sorted(units, key=lambda group: max(p.stat().st_mtime for p in group), reverse=True):
         length = sum(p.stat().st_size for p in group)
-        if size + length <= DOWNLOAD_LIMIT:
+        if size + length <= limit:
             chosen.extend(group)
             size += length
     with tempfile.TemporaryDirectory(prefix="download-snapshot-", dir=cache) as temporary:
@@ -317,6 +318,102 @@ def objects(root, cache, logs, reset=False):
             subprocess.run([str(ccache), "-M", "2G", "-c"], env=env, check=False)
 
 
+CACHE_MARGIN = GIB
+OBJECTS_LIMIT = 4 * GIB
+
+
+def volume_space(path):
+    """Use available blocks for the runner user, not root-only reserved blocks."""
+    existing = Path(path)
+    while not existing.exists():
+        existing = existing.parent
+    status = os.statvfs(existing)
+    return {
+        "device": existing.stat().st_dev,
+        "free": status.f_bavail * status.f_frsize,
+        "inodes": status.f_favail if status.f_files else None,
+    }
+
+
+def cache_temp():
+    # Match actions/cache's createTempDirectory; TMPDIR does not control it.
+    return Path(os.getenv("RUNNER_TEMP") or "/home/actions/temp")
+
+
+def record_space(logs, data):
+    with (logs / "cache-space-checks.jsonl").open("a") as stream:
+        stream.write(json.dumps(data) + "\n")
+    print("Cache space check: " + json.dumps(data))
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+            stream.write(f"* Cache {data['phase']} {data['layer']}: {data['reason']}\n")
+
+
+def guard_restore(cache, logs):
+    temporary = volume_space(cache_temp())
+    destination = volume_space(cache)
+    limits = {"downloads": DOWNLOAD_LIMIT, "objects": OBJECTS_LIMIT, "rust": RUST_LIMIT}
+    total = sum(limits.values())
+    for layer, limit in limits.items():
+        same = temporary["device"] == destination["device"]
+        required = total + limit + CACHE_MARGIN if same else limit + CACHE_MARGIN
+        enough = temporary["free"] >= required
+        if not same:
+            enough = enough and destination["free"] >= total + CACHE_MARGIN
+        for space in (temporary, destination):
+            enough = enough and (space["inodes"] is None or space["inodes"] >= 4096)
+        output("restore-" + layer, str(enough).lower())
+        record_space(logs, {
+            "phase": "restore", "layer": layer, "temporary": str(cache_temp()),
+            "temporary_space": temporary, "destination_space": destination,
+            "required_temp_bytes": required, "ready": enough,
+            "reason": "space available" if enough else "skip restore: insufficient space or inodes",
+        })
+
+
+def guard_save(root, cache, logs, layer):
+    if layer not in ("downloads", "objects", "rust"):
+        raise ValueError("Unknown cache layer")
+    temporary = volume_space(cache_temp())
+    files = regular_files(cache / layer)
+    size = sum(p.stat().st_size for p in files)
+    metadata = len(files) * 4096
+    resized = False
+    # Zstd archives can be slightly larger than incompressible inputs.
+    required = size + size // 50 + metadata + CACHE_MARGIN
+    if layer == "downloads" and size and required > temporary["free"]:
+        budget = max(0, (temporary["free"] - CACHE_MARGIN - metadata) * 100 // 102)
+        budget = min(DOWNLOAD_LIMIT, budget)
+        if budget >= 256 * 1024 * 1024:
+            snapshot(root, cache, limit=budget)
+            files = regular_files(cache / layer)
+            size = sum(p.stat().st_size for p in files)
+            required = size + size // 50 + len(files) * 4096 + CACHE_MARGIN
+            resized = True
+            temporary = volume_space(cache_temp())
+    ready = bool(size) and temporary["free"] >= required
+    ready = ready and (temporary["inodes"] is None or temporary["inodes"] >= 4096)
+    output("ready", str(ready).lower())
+    reason = "space available" if ready else "skip save: empty cache or insufficient temporary space"
+    if ready and resized:
+        reason = "download snapshot reduced to fit temporary space"
+    record_space(logs, {
+        "phase": "save", "layer": layer, "temporary": str(cache_temp()),
+        "temporary_space": temporary, "payload_bytes": size,
+        "required_temp_bytes": required, "resized": resized, "ready": ready, "reason": reason,
+    })
+    report = logs / "cache-report.md"
+    if report.exists():
+        lines = report.read_text().splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith("| " + layer + " |"):
+                parts = line.split("|")
+                parts[-2] = f" {size / GIB:.2f} GiB "
+                lines[index] = "|".join(parts)
+        lines.extend(["", f"Save guard ({layer}): {reason}."])
+        report.write_text("\n".join(lines) + "\n")
+
+
 def main():
     operation = sys.argv[1]
     root = Path(sys.argv[2]).resolve()
@@ -356,6 +453,10 @@ def main():
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(text)
+    elif operation == "guard-restore":
+        guard_restore(cache, logs)
+    elif operation == "guard-save":
+        guard_save(root, cache, logs, sys.argv[3])
     elif operation == "rust-restore":
         try:
             rust_restore(root, cache, Path(sys.argv[3]), sys.argv[4], sys.argv[5])
