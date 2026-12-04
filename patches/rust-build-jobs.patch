@@ -1,0 +1,11 @@
+--- a/Makefile
++++ b/Makefile
+@@ -78,6 +78,8 @@
+ 	--release-channel=stable \
+ 	--enable-cargo-native-static \
+ 	--bootstrap-cache-path=$(DL_DIR)/rustc \
++	--set=build.jobs=2 \
++	--set=llvm.link-jobs=1 \
+ 	$(TARGET_CONFIGURE_ARGS)
+ 
+ define Host/Configure
