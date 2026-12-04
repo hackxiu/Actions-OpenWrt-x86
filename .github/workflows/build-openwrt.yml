@@ -30,6 +30,7 @@ env:
 
   CLASH_KERNEL: amd64
   TZ: Asia/Shanghai
+  CCACHE_MAXSIZE: 2G
   DOWNLOAD_MIRROR: https://sources.immortalwrt.org
   CURL_OPTIONS: '--max-time 1800 --retry-max-time 240 --speed-limit 1024 --speed-time 30'
 
@@ -45,11 +46,18 @@ jobs:
 
     steps:
 
+    - name: Checkout Repository
+      uses: actions/checkout@main
+
+    - name: Prepare GitHub Build Environment
+      run: bash scripts/prepare-github-runner.sh
+
     - name: Maximize Build Space
       uses: easimon/maximize-build-space@master
       with:
-        root-reserve-mb: 6144
-        swap-size-mb: 10240
+        root-reserve-mb: 8192
+        temp-reserve-mb: 1024
+        swap-size-mb: 4096
         remove-dotnet: 'true'
         remove-android: 'true'
         remove-haskell: 'true'
@@ -57,31 +65,30 @@ jobs:
         remove-docker-images: 'true'
         build-mount-path: '/workdir'
 
-    - name: Checkout Repository
-      uses: actions/checkout@main
-
-    - name: Show Disk Space
-      run: df -h
-
-    - name: Prepare Build Environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
+    - name: Initialize Build Workspace
       run: |
-        sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_environment.sh)'
-        sudo timedatectl set-timezone "$TZ"
         sudo mkdir -p /workdir
-        sudo chown $USER:$GROUPS /workdir
+        sudo chown "$(id -u):$(id -g)" /workdir
+        mkdir -p /workdir/tmp /workdir/.cache/go-build /workdir/.cache/go-mod /workdir/.cargo
+        echo "TMPDIR=/workdir/tmp" >> "$GITHUB_ENV"
+        echo "GOCACHE=/workdir/.cache/go-build" >> "$GITHUB_ENV"
+        echo "GOMODCACHE=/workdir/.cache/go-mod" >> "$GITHUB_ENV"
+        echo "CARGO_HOME=/workdir/.cargo" >> "$GITHUB_ENV"
+        df -h / /workdir
+        df -i / /workdir
 
     - name: Clone Source Code
       working-directory: /workdir
       run: |
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
+        git clone --depth 1 --single-branch "$REPO_URL" -b "$REPO_BRANCH" openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
     - name: Cache
       uses: klever1988/cachewrtbuild@main
       with:
         ccache: 'true'
+        toolchain: 'false'
+        skip: 'false'
         clean: 'false'
         prefix: ${{ github.workspace }}/openwrt
 
@@ -161,6 +168,15 @@ jobs:
         make download -j8
         find dl -size -1024c -delete
 
+    - name: Build Rust Toolchain and Release Bootstrap Space
+      env:
+        CARGO_BUILD_JOBS: '2'
+      run: |
+        cd openwrt
+        make -j2 JOBS=1 -l6 package/feeds/packages/rust/host/compile
+        bash "$GITHUB_WORKSPACE/scripts/clean-rust-bootstrap.sh" "$PWD"
+        df -h / /workdir
+
     - name: Compile Firmware (auto-stop on error)
       env:
         GOMAXPROCS: '2'
@@ -178,7 +194,11 @@ jobs:
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
     - name: Show Disk Usage
-      run: df -hT
+      if: always()
+      run: |
+        df -hT
+        df -i -x tmpfs -x devtmpfs
+        du -sh /workdir/openwrt/build_dir /workdir/openwrt/staging_dir /workdir/openwrt/dl 2>/dev/null || true
 
     - name: Delete Useless Files
       run: |
