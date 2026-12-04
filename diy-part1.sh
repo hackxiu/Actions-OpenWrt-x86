@@ -1,4 +1,5 @@
 #!/bin/bash
+set -Eeuo pipefail
 #
 # Copyright (c) 2019-2020 P3TERX <https://p3terx.com>
 #
@@ -13,14 +14,19 @@
 # Uncomment a feed source
 
 # Custom git
-function git_sparse_clone() {
-	branch="$1" repourl="$2" && shift 2
-	git clone --depth=1 -b $branch --single-branch --filter=blob:none --sparse $repourl
-	repodir=$(echo $repourl | awk -F '/' '{print $(NF)}')
-	cd $repodir && git sparse-checkout set $@
-	mv -f $@ ../package
-	cd .. && rm -rf $repodir
-}
+function git_sparse_clone() (
+    local branch="$1" repourl="$2" repodir
+    shift 2
+    repodir=$(mktemp -d "$PWD/.sparse-clone.XXXXXX")
+    trap 'rm -rf -- "$repodir"' EXIT
+    git clone --depth 1 --single-branch --filter=blob:none --sparse -b "$branch" "$repourl" "$repodir"
+    git -C "$repodir" sparse-checkout set -- "$@"
+    local path
+    for path in "$@"; do
+        test -d "$repodir/$path"
+        mv -- "$repodir/$path" package/
+    done
+)
 
 # Add a feed source
 sed -i "/helloworld/d" "feeds.conf.default"
@@ -38,7 +44,7 @@ git_sparse_clone master https://github.com/linkease/nas-packages network/service
 mkdir -p files/usr/share
 mkdir -p files/etc/
 touch files/etc/hackxiu_version
-mkdir wget
+mkdir -p wget
 touch wget/DISTRIB_REVISION1
 touch wget/DISTRIB_REVISION3
 touch files/usr/share/Check_Update.sh
