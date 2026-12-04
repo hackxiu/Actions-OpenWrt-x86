@@ -1,0 +1,23 @@
+--- a/Makefile
++++ b/Makefile
+@@ -122,7 +122,7 @@
+ 	))
+ endef
+ 
+-define Host/Compile
++define Host/Compile/Uncached
+ 	( \
+ 		HOST_LLVM_RUSTFLAGS="$$$$(cat $(HOST_BUILD_DIR)/.host-llvm-rustflags 2>/dev/null || true)"; \
+ 		RUSTFLAGS_BOOTSTRAP_VAL="$(if $(RUSTFLAGS_BOOTSTRAP),$(strip $(RUSTFLAGS_BOOTSTRAP)),$$$${RUSTFLAGS_BOOTSTRAP:-})"; \
+@@ -143,6 +143,11 @@
+ 	)
+ endef
+ 
++define Host/Compile
++	$(PYTHON) "$(TOPDIR)/.ci/ci-cache.py" rust-restore "$(TOPDIR)" "$(HOST_BUILD_DIR)" "$(RUSTC_HOST_ARCH)" "$(RUSTC_TARGET_ARCH)" || \
++		$(call Host/Compile/Uncached)
++endef
++
+ define Host/Install
+ 	( \
+ 		cd $(HOST_BUILD_DIR)/build/dist ; \
