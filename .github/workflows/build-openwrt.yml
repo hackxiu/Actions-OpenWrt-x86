@@ -18,6 +18,14 @@ on:
         description: 'SSH connection to Actions'
         required: false
         default: 'false'
+      cache_mode:
+        description: 'Cache: normal restores/saves, refresh skips restore, off disables cross-run caches'
+        type: choice
+        options:
+          - normal
+          - refresh
+          - 'off'
+        default: normal
 
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
@@ -31,14 +39,13 @@ env:
   CLASH_KERNEL: amd64
   TZ: Asia/Shanghai
   CCACHE_MAXSIZE: 2G
+  CI_CACHE_ROOT: /workdir/cache
+  CI_LOG_DIR: /workdir/ci-logs
+  CACHE_MODE: ${{ inputs.cache_mode || 'normal' }}
   DOWNLOAD_MIRROR: https://sources.immortalwrt.org
   CURL_OPTIONS: '--max-time 1800 --retry-max-time 240 --speed-limit 1024 --speed-time 30'
 
-  UPLOAD_BIN_DIR: false
-  UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
-  UPLOAD_COWTRANSFER: false
-  UPLOAD_WETRANSFER: false
 
 jobs:
   build:
@@ -153,45 +160,67 @@ jobs:
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
     # ---------------- Build -------------
-    - name: Prepare Build Configuration and Cache Keys
+    # Cache policy and paths are centralized in scripts/ci-cache.py.
+    - name: Prepare Cache Configuration
       id: keys
       run: |
-        cd openwrt
-        printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
-        make defconfig
-        bash "$GITHUB_WORKSPACE/scripts/ci-cache-keys.sh" "$PWD"
+        python3 scripts/ci-cache.py configure /workdir/openwrt
+        make -C /workdir/openwrt defconfig
+        python3 scripts/ci-cache.py keys /workdir/openwrt
 
-    - name: Restore Download Cache
+    - name: Restore Downloads
       id: downloads
+      if: env.CACHE_MODE == 'normal'
       continue-on-error: true
       uses: actions/cache/restore@v5
       with:
-        path: /workdir/openwrt/dl
-        key: ${{ steps.keys.outputs.download-key }}
-        restore-keys: |
-          owrt-dl-v1-
+        path: /workdir/cache/downloads
+        key: ${{ steps.keys.outputs.downloads-key }}
+        restore-keys: ${{ steps.keys.outputs.downloads-prefix }}
 
-    - name: Restore Ccache
-      id: ccache
+    - name: Restore Compiler Objects
+      id: objects
+      if: env.CACHE_MODE == 'normal'
       continue-on-error: true
       uses: actions/cache/restore@v5
       with:
-        path: /workdir/openwrt/.ccache
-        key: ${{ steps.keys.outputs.ccache-key }}
-        restore-keys: |
-          ${{ steps.keys.outputs.ccache-prefix }}
+        path: /workdir/cache/objects
+        key: ${{ steps.keys.outputs.objects-key }}
+        restore-keys: ${{ steps.keys.outputs.objects-prefix }}
+
+    # This prefix contains the full Rust compatibility fingerprint; no broader fallback.
+    - name: Restore Rust Distributions
+      id: rust-cache
+      if: env.CACHE_MODE == 'normal'
+      continue-on-error: true
+      uses: actions/cache/restore@v5
+      with:
+        path: /workdir/cache/rust
+        key: ${{ steps.keys.outputs.rust-key }}
+        restore-keys: ${{ steps.keys.outputs.rust-prefix }}
+
+    - name: Initialize Restored Caches
+      run: |
+        python3 scripts/ci-cache.py hydrate /workdir/openwrt
+        python3 scripts/ci-cache.py reset /workdir/openwrt
 
     - name: Download Package
       id: download
       run: bash scripts/ci-build.sh download
 
-    - name: Save Download Cache
-      if: steps.download.outcome == 'success' && steps.downloads.outputs.cache-hit != 'true'
+    - name: Snapshot Initial Downloads
+      id: seed
+      if: env.CACHE_MODE != 'off' && steps.downloads.outputs.cache-matched-key == ''
+      continue-on-error: true
+      run: python3 scripts/ci-cache.py snapshot /workdir/openwrt
+
+    - name: Save Initial Downloads
+      if: env.CACHE_MODE != 'off' && steps.download.outcome == 'success' && steps.seed.outcome == 'success' && steps.downloads.outputs.cache-matched-key == ''
       continue-on-error: true
       uses: actions/cache/save@v5
       with:
-        path: /workdir/openwrt/dl
-        key: ${{ steps.keys.outputs.download-key }}
+        path: /workdir/cache/downloads
+        key: ${{ steps.keys.outputs.downloads-key }}-seed
 
     - name: Build OpenWrt Tools
       run: bash scripts/ci-build.sh tools
@@ -199,46 +228,55 @@ jobs:
     - name: Build Target Toolchain
       run: bash scripts/ci-build.sh toolchain
 
-    - name: Build Rust Toolchain and Release Bootstrap Space
-      env:
-        CARGO_BUILD_JOBS: '2'
-      run: |
-        bash scripts/ci-build.sh rust
-        bash scripts/clean-rust-bootstrap.sh /workdir/openwrt
-        df -h / /workdir
+    - name: Build Rust Toolchain
+      id: rust
+      run: bash scripts/ci-build.sh rust
 
-    - name: Compile Firmware (auto-stop on error)
-      env:
-        GOMAXPROCS: '2'
-        CARGO_BUILD_JOBS: '2'
-      run: |
-        cd openwrt
-        echo "Using 4 make jobs, single-job BTF, and 2 Rust jobs"
-        
-        # ❗ 必须：失败立即终止
-        bash "$GITHUB_WORKSPACE/scripts/ci-build.sh" firmware
-
-        # 获取设备名
-        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
-        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
-
-    - name: Save Ccache
-      if: ${{ always() && !cancelled() && steps.ccache.outcome == 'success' }}
+    # Save verified Rust distributions before clearing the large bootstrap build tree.
+    - name: Save Rust Distributions
+      if: env.CACHE_MODE != 'off' && steps.rust.outputs.cache-ready == 'true' && steps.rust.outputs.cache-save == 'true'
       continue-on-error: true
       uses: actions/cache/save@v5
       with:
-        path: /workdir/openwrt/.ccache
-        key: ${{ steps.keys.outputs.ccache-key }}
+        path: /workdir/cache/rust
+        key: ${{ steps.keys.outputs.rust-key }}
 
-    - name: Build Diagnostics
-      if: always()
+    - name: Release Rust Bootstrap Space
+      run: bash scripts/clean-rust-bootstrap.sh /workdir/openwrt
+
+    - name: Compile Firmware
       run: |
-        if [ -x openwrt/staging_dir/host/bin/ccache ]; then
-          export CCACHE_DIR=/workdir/openwrt/.ccache
-          openwrt/staging_dir/host/bin/ccache -s | tee /workdir/ci-logs/ccache-statistics.txt
-        fi
-        du -sh openwrt/dl openwrt/.ccache openwrt/tmp/go-build openwrt/dl/go-mod-cache openwrt/dl/cargo 2>/dev/null || true
+        bash scripts/ci-build.sh firmware
+        cd openwrt
+        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
+        echo "FILE_DATE=_$(date +'%Y%m%d%H%M')" >> "$GITHUB_ENV"
+
+    - name: Finalize Cache Snapshots and Statistics
+      id: finish
+      if: ${{ always() && !cancelled() && steps.keys.outcome == 'success' }}
+      continue-on-error: true
+      env:
+        DOWNLOAD_CACHE_MATCH: ${{ steps.downloads.outputs.cache-matched-key }}
+        OBJECT_CACHE_MATCH: ${{ steps.objects.outputs.cache-matched-key }}
+        RUST_CACHE_MATCH: ${{ steps.rust-cache.outputs.cache-matched-key }}
+      run: python3 scripts/ci-cache.py finish /workdir/openwrt
+
+    - name: Save Final Downloads
+      if: ${{ always() && !cancelled() && env.CACHE_MODE != 'off' && steps.download.outcome == 'success' && steps.finish.outcome == 'success' }}
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: /workdir/cache/downloads
+        key: ${{ steps.keys.outputs.downloads-key }}
+
+    - name: Save Compiler Objects
+      if: ${{ always() && !cancelled() && env.CACHE_MODE != 'off' && steps.finish.outcome == 'success' }}
+      continue-on-error: true
+      uses: actions/cache/save@v5
+      with:
+        path: /workdir/cache/objects
+        key: ${{ steps.keys.outputs.objects-key }}
 
     - name: Upload Build Logs
       if: always()
