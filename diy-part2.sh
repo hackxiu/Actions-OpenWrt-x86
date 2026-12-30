@@ -51,7 +51,7 @@ chmod 0755 files/etc/uci-defaults/99-z-bypass-lan
 
 # Nginx stable security release and compatible modules (after feeds update/install)
 DIY_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-patch -p1 -d feeds/packages/net/nginx < "$DIY_SCRIPT_DIR/patches/nginx-stable-1.30.8.patch" || exit 1
+patch -p1 -d feeds/packages/net/nginx < "$DIY_SCRIPT_DIR/patches/nginx-stable-1.30.9.patch" || exit 1
 patch -p1 -d feeds/packages/lang/rust < "$DIY_SCRIPT_DIR/patches/rust-build-jobs.patch" || exit 1
 patch -p1 -d feeds/packages/lang/rust < "$DIY_SCRIPT_DIR/patches/rust-dist-cache.patch" || exit 1
 
